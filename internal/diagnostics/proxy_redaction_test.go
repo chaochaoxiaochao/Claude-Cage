@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 const proxyFailure = `time="2026-11-14T10:20:30+08:00" level=warning msg="[TCP] dial CAGE (match Match/) 192.0.2.8:63839 --> api.github.com:443 error: static.example-provider.io:1337 connect error: dns resolve failed: context deadline exceeded"`
@@ -108,6 +109,8 @@ func TestStreamConsumerKeepsStoredRecordsRedacted(t *testing.T) {
 
 func TestExportRedactsLegacyProxyMessages(t *testing.T) {
 	store := New(t.TempDir())
+	// The fixed event time below must stay within the retention window.
+	store.now = func() time.Time { return time.Date(2026, 11, 14, 3, 0, 0, 0, time.UTC) }
 	if err := store.Clean(); err != nil {
 		t.Fatal(err)
 	}
