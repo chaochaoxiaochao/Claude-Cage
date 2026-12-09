@@ -1,0 +1,38 @@
+name: Linux cage binary
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: cage-linux-binary-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Build cage
+        run: |
+          make cage
+          ./_output/bin/cage --version || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cage-linux-amd64-${{ github.sha }}
+          path: _output/bin/cage
+          retention-days: 14
