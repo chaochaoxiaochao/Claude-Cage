@@ -311,6 +311,52 @@ func TakeRunFlag(args []string, flag string) (given bool, rest []string, err err
 	return given, rest, nil
 }
 
+// TakeRunValue removes `flag VALUE` (or flag=VALUE) from the options of a
+// run, the words before its command, and returns VALUE: "" when not given.
+func TakeRunValue(args []string, flag string) (value string, rest []string, err error) {
+	rest = make([]string, 0, len(args))
+	given := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var probe VMOpts
+		if n, err := probe.take(args[i:]); err != nil {
+			return "", nil, err
+		} else if n > 0 {
+			rest = append(rest, args[i:i+n]...)
+			i += n - 1
+			continue
+		}
+		found := ""
+		switch {
+		case a == flag:
+			if i+1 >= len(args) || args[i+1] == "" {
+				return "", nil, fmt.Errorf("%s needs a value", flag)
+			}
+			found = args[i+1]
+			i++
+		case strings.HasPrefix(a, flag+"="):
+			if found = strings.TrimPrefix(a, flag+"="); found == "" {
+				return "", nil, fmt.Errorf("%s needs a value", flag)
+			}
+		case a == "--tty" || a == "--here" || strings.HasPrefix(a, "--workdir="):
+			rest = append(rest, a)
+			continue
+		case a == "--workdir" && i+1 < len(args):
+			rest = append(rest, a, args[i+1])
+			i++
+			continue
+		default:
+			// "--" or the command: everything from here is the command's.
+			return value, append(rest, args[i:]...), nil
+		}
+		if given {
+			return "", nil, fmt.Errorf("%s given more than once", flag)
+		}
+		value, given = found, true
+	}
+	return value, rest, nil
+}
+
 // `shell [-c "command"]`: a login zsh in the VM, ~/.zshenv loaded. A word
 // it does not know is an error, not something skipped.
 func (e *app) shellCmd(ctx context.Context, opts VMOpts, args []string) int {

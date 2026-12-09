@@ -60,8 +60,11 @@ cage run COMMAND   Execute a command in the shared environment: from the current
                    from the environment directory (with a notice on stderr).
                    --here requires the current directory (asks before sharing
                    it on a terminal, fails otherwise); --workdir DIR runs from
-                   DIR in the environment
-cage claude        Run Claude Code in the shared environment
+                   DIR in the environment; --claude-account auto|ID runs it
+                   with a Workbench Claude account (auto follows the account
+                   pool's scheduling), held until the command exits
+cage claude        Run Claude Code in the shared environment with an
+                   automatically selected Workbench Claude account
 cage stop          Stop the shared Cage environment and its proxy core
                    --keep-proxy keeps the core running for an environment restart
 cage list          List this cage profile's VMs
@@ -558,6 +561,17 @@ func run() int {
 		}
 		return 0
 	}
+	claudeAccount := ""
+	if args[0] == "run" {
+		var rest []string
+		if claudeAccount, rest, err = cli.TakeRunValue(args[1:], "--claude-account"); err != nil {
+			return fail(err)
+		}
+		args = append([]string{"run"}, rest...)
+		if claudeAccount != "" && containerenv.Configured(filepath.Dir(path)) {
+			return fail(errors.New("--claude-account 暂不支持容器运行环境"))
+		}
+	}
 	if args[0] == "run" {
 		// Before the switch to the environment directory below.
 		here, hereErr := os.Getwd()
@@ -663,7 +677,57 @@ func run() int {
 	if args[0] == "run" || args[0] == "shell" || args[0] == "claude" {
 		warnClosedNetwork(path, os.Stderr)
 	}
+	if args[0] == "claude" {
+		if run, ok := claudeAutoRun(args[1:]); ok {
+			args, claudeAccount = run, "auto"
+		}
+	}
+	if claudeAccount != "" {
+		return runWithClaudeAccount(path, claudeAccount, args[1:])
+	}
 	return cli.Main(args, cli.Stdio())
+}
+
+// claudeAutoRun is `cage claude` as a run with an automatic account. A scratch
+// VM (VM options) keeps the plain launch.
+func claudeAutoRun(args []string) ([]string, bool) {
+	workdir, tty, vmOptions, command, err := cli.SplitRun(args)
+	if err != nil || vmOptions || workdir != "" {
+		return nil, false
+	}
+	run := []string{"run"}
+	if tty {
+		run = append(run, "--tty")
+	}
+	return append(append(run, "--", "claude", "--dangerously-skip-permissions"), command...), true
+}
+
+// runWithClaudeAccount keeps the account leased from the controller until the
+// guest command exits, then releases it with this process.
+func runWithClaudeAccount(path, account string, args []string) int {
+	workdir, tty, vmOptions, command, err := cli.SplitRun(args)
+	if err != nil {
+		return fail(err)
+	}
+	if vmOptions {
+		return fail(errors.New("--claude-account 只能用于共享环境，不能与临时 VM 选项一起使用"))
+	}
+	if len(command) == 0 {
+		return fail(errors.New("Usage: cage run --claude-account auto|ID [--tty] [--workdir DIR] <command> [args]"))
+	}
+	lease, err := workbench.LeaseClaudeAccount(context.Background(), path, account, command)
+	if err != nil {
+		return fail(err)
+	}
+	defer lease.Close()
+	run := []string{"run"}
+	if workdir != "" {
+		run = append(run, "--workdir", workdir)
+	}
+	if tty {
+		run = append(run, "--tty")
+	}
+	return cli.Main(append(run, "--", "bash", "-c", lease.Script), cli.Stdio())
 }
 
 func containerInstallScript(kind string) (string, error) {

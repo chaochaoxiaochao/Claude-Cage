@@ -1,7 +1,7 @@
 {
   "name": "cage-workbench",
   "private": true,
-  "version": "0.2.1-wired.1",
+  "version": "0.2.1-wired.2",
   "type": "module",
   "scripts": {
     "prepare-vnc": "node scripts/prepare-vnc.mjs",

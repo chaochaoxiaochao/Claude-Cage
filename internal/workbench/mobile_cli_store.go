@@ -138,6 +138,7 @@ type mobileCLIStore struct {
 	running    map[string]bool // Fresh guest process observation, never restored from disk.
 	desktop    map[string]bool // Claude Desktop ownership from the same live observation.
 	generation string
+	holds      map[string]int // Accounts held by running `cage run --claude-account` processes.
 }
 
 func (m *mobileCLIStore) epochLocked() string {
@@ -333,7 +334,29 @@ func (m *mobileCLIStore) activeAccounts() map[string]int {
 			count[run.record.Account.ID]++
 		}
 	}
+	for id, n := range m.holds {
+		count[id] += n
+	}
 	return count
+}
+
+func (m *mobileCLIStore) holdAccount(id string) func() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.holds == nil {
+		m.holds = make(map[string]int)
+	}
+	m.holds[id]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.holds[id]--; m.holds[id] <= 0 {
+				delete(m.holds, id)
+			}
+		})
+	}
 }
 func (m *mobileCLIStore) stopAll() {
 	m.mu.Lock()
