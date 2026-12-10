@@ -35,8 +35,12 @@ jobs:
         run: |
           getent hosts archive.ubuntu.com
           getent hosts security.ubuntu.com
-          apt-get -o APT::Update::Error-Mode=any update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libjson-glib-dev dpkg-dev curl ca-certificates git qemu-system-x86 qemu-utils ovmf openssh-client iproute2 dbus-x11 xvfb xauth fonts-noto-cjk zsh sudo tzdata
+          for attempt in 1 2 3; do
+            apt-get -o APT::Update::Error-Mode=any update &&
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libjson-glib-dev dpkg-dev curl ca-certificates git qemu-system-x86 qemu-utils ovmf openssh-client iproute2 dbus-x11 xvfb xauth fonts-noto-cjk zsh sudo tzdata && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 20
+          done
           # Ubuntu 22.04 predates safe.bareRepository. Build the signed upstream
           # v2.52.0 revision on this ABI without needing the Launchpad PPA API.
           DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev libcurl4-openssl-dev libexpat1-dev zlib1g-dev gettext
