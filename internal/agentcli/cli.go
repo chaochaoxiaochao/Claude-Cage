@@ -401,7 +401,7 @@ func environmentCheck(state json.RawMessage) (code, status, next string) {
 		return "network_not_ready", "blocked", "inspect_network_policy"
 	case view.NetworkPaused:
 		return "network_paused", "blocked", "network.check"
-	case view.Safety.Gate != nil && view.Safety.Gate.Mode == cage.GateChecking:
+	case view.Safety.Gate != nil && (view.Safety.Gate.Mode == cage.GateChecking || view.Safety.Gate.Mode == cage.GateRechecking):
 		return "network_checking", "waiting", "status"
 	case view.NetworkOpen != nil && !*view.NetworkOpen:
 		return "network_closed", "blocked", "network.check"

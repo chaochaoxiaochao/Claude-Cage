@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -14,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 func fixtureSafetyReport(g *EgressGate) SafetyReport {
@@ -47,6 +51,242 @@ func fixtureGrant(t *testing.T, g *EgressGate) SafetyReport {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func fixtureEchoGate(t *testing.T) *EgressGate {
+	t.Helper()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		conn, reader, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = reader.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = reader.Flush()
+		_, _ = io.Copy(conn, reader)
+	}))
+	t.Cleanup(proxy.Close)
+	cfg := DefaultConfig()
+	cfg.ProxyURL = proxy.URL
+	g, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { g.Close("test complete") })
+	fixtureGrant(t, g)
+	return g
+}
+
+func assertGateEcho(t *testing.T, conn net.Conn, value string) {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(conn, value); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, len(value))
+	if _, err := io.ReadFull(conn, response); err != nil || string(response) != value {
+		t.Fatalf("echo = %q, %v; want %q", response, err, value)
+	}
+}
+
+func TestRecheckPreservesEstablishedPublicConnection(t *testing.T) {
+	g := fixtureEchoGate(t)
+	conn, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	assertGateEcho(t, conn, "open")
+	if err := g.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	if state := g.Status(); state.Mode != GateRechecking || state.Connections != 1 {
+		t.Fatalf("recheck state = %+v", state)
+	}
+	assertGateEcho(t, conn, "rechecking")
+	for _, fault := range []bool{true, false} {
+		if err := g.SetFault(fault); err != nil {
+			t.Fatal(err)
+		}
+		assertGateEcho(t, conn, "fault")
+	}
+	report := fixtureSafetyReport(g)
+	report.ID = "replacement-report"
+	if err := g.Grant(report); err != nil {
+		t.Fatal(err)
+	}
+	if state := g.Status(); state.Mode != GateOpen || state.Report == nil || state.Report.ID != report.ID || state.Connections != 1 {
+		t.Fatalf("replacement grant = %+v", state)
+	}
+	assertGateEcho(t, conn, "grant")
+}
+
+func TestRecheckPreservesPublicDialAdmittedBeforeTransition(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		close(started)
+		<-release
+		conn, reader, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = reader.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = reader.Flush()
+		_, _ = io.Copy(conn, reader)
+	}))
+	t.Cleanup(proxy.Close)
+	cfg := DefaultConfig()
+	cfg.ProxyURL = proxy.URL
+	g, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { g.Close("test complete") })
+	fixtureGrant(t, g)
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		conn, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443")
+		finished <- result{conn: conn, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("public dial did not reach the admitted proxy handshake")
+	}
+	if err := g.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	var opened result
+	select {
+	case opened = <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("admitted public dial did not finish during recheck")
+	}
+	if opened.err != nil {
+		t.Fatal(opened.err)
+	}
+	defer opened.conn.Close()
+	assertGateEcho(t, opened.conn, "admitted")
+}
+
+func TestRecheckDeniesNewPublicTrafficAndCountsIt(t *testing.T) {
+	g := fixtureGate(t)
+	fixtureGrant(t, g)
+	if err := g.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	before := g.Status().Counters
+	if _, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443"); !errors.Is(err, ErrGateClosed) {
+		t.Fatalf("public dial error = %v", err)
+	}
+	query := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	if _, err := g.ExchangeDNS(t.Context(), query); !errors.Is(err, ErrGateClosed) {
+		t.Fatalf("DNS error = %v", err)
+	}
+	after := g.Status().Counters
+	if after.TCPDenied != before.TCPDenied+1 || after.DNSDenied != before.DNSDenied+1 {
+		t.Fatalf("denial counters before=%+v after=%+v", before, after)
+	}
+}
+
+func TestRecheckPublicLeaseAndCheckDeadlineRemainFailClosed(t *testing.T) {
+	for _, deadline := range []string{"public lease", "check deadline"} {
+		t.Run(deadline, func(t *testing.T) {
+			g := fixtureEchoGate(t)
+			conn, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := g.BeginRecheck(); err != nil {
+				t.Fatal(err)
+			}
+			g.mu.Lock()
+			if deadline == "public lease" {
+				g.armUntilLocked(time.Now().Add(20 * time.Millisecond))
+			} else {
+				g.armCheckUntilLocked(time.Now().Add(20 * time.Millisecond))
+			}
+			g.mu.Unlock()
+			limit := time.Now().Add(time.Second)
+			for g.Status().Mode != GateClosed && time.Now().Before(limit) {
+				time.Sleep(time.Millisecond)
+			}
+			if state := g.Status(); state.Mode != GateClosed {
+				t.Fatalf("expired %s retained state %+v", deadline, state)
+			}
+			if _, err := io.WriteString(conn, "revoked"); err == nil {
+				t.Fatalf("expired %s retained established stream", deadline)
+			}
+		})
+	}
+}
+
+func TestExpiredPublicLeaseCannotBeReplacedByLateRecheckGrant(t *testing.T) {
+	g := fixtureEchoGate(t)
+	conn, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := g.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	report := fixtureSafetyReport(g)
+	g.mu.Lock()
+	if g.publicTimer != nil {
+		g.publicTimer.Stop()
+	}
+	g.publicUntil = time.Now().Add(-time.Millisecond)
+	g.state.Until = g.publicUntil
+	g.mu.Unlock()
+	if err := g.Grant(report); !errors.Is(err, ErrGateClosed) {
+		t.Fatalf("late grant error = %v", err)
+	}
+	if state := g.Status(); state.Mode != GateClosed {
+		t.Fatalf("late grant reopened expired public lease: %+v", state)
+	}
+	if _, err := io.WriteString(conn, "revoked"); err == nil {
+		t.Fatal("late grant retained established public stream")
+	}
+}
+
+func TestFailedRecheckRevokesEstablishedPublicConnection(t *testing.T) {
+	g := fixtureEchoGate(t)
+	conn, err := g.DialContext(t.Context(), "tcp", "8.8.8.8:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := g.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	report := fixtureSafetyReport(g)
+	report.Checks[0].State = CheckFailed
+	if err := g.Grant(report); err == nil {
+		t.Fatal("failed critical report was granted")
+	}
+	if state := g.Status(); state.Mode != GateClosed {
+		t.Fatalf("failed recheck retained state %+v", state)
+	}
+	if _, err := io.WriteString(conn, "revoked"); err == nil {
+		t.Fatal("failed recheck retained established stream")
+	}
 }
 
 func TestSafetyReportRequiresCompleteCurrentEvidence(t *testing.T) {
@@ -126,6 +366,13 @@ func TestRenewCannotOutliveItsReport(t *testing.T) {
 	}
 	if g.Status().Until.After(expiry) {
 		t.Fatal("renewal exceeded report lifetime")
+	}
+	before := g.Status().Until
+	if err := g.Renew(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if after := g.Status().Until; !after.Equal(before) {
+		t.Fatalf("clamped renewal changed deadline: before=%s after=%s", before, after)
 	}
 }
 

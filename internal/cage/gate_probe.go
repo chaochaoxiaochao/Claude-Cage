@@ -435,19 +435,19 @@ func (g *EgressGate) dialDiagnostic(ctx context.Context) (net.Conn, error) {
 	}
 	defer done()
 	client, server := net.Pipe()
-	tracked, err := g.track(client, epoch)
+	tracked, err := g.trackDiagnostic(client, epoch)
 	if err != nil {
 		server.Close()
 		return nil, err
 	}
 	g.mu.Lock()
-	if !g.validLocked(epoch) {
+	if !g.checkValidLocked(epoch) {
 		g.mu.Unlock()
 		_ = tracked.Close()
 		_ = server.Close()
 		return nil, ErrGateClosed
 	}
-	parent, fault := g.epochContext, g.state.Fault
+	parent, fault := g.checkContext, g.state.Fault
 	g.mu.Unlock()
 	go g.serveDiagnostic(parent, server, fault)
 	return tracked, nil

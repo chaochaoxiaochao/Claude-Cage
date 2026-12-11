@@ -140,7 +140,7 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			controlMu.Lock()
 			defer controlMu.Unlock()
 			var cfg Config
-			if command.Action == "check" || command.Action == "grant" || command.Action == "renew" || command.Action == "proxy-revision" {
+			if command.Action == "check" || command.Action == "recheck" || command.Action == "grant" || command.Action == "renew" || command.Action == "proxy-revision" {
 				var e error
 				cfg, e = Load(configPath)
 				if e == nil {
@@ -182,13 +182,32 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				} else {
 					gate.Close("配置无法同步，请停止并重新启动环境后检测")
 				}
+			case "recheck":
+				gate.mu.Lock()
+				configurationChanged := !reflect.DeepEqual(gate.config, cfg)
+				gate.mu.Unlock()
+				if configurationChanged {
+					gate.Close("配置已变更，请重新检测")
+					operationError = errors.New("配置已变更，请重新检测")
+				} else {
+					operationError = gate.BeginRecheck()
+				}
 			case "fault":
 				operationError = gate.SetFault(command.Fault)
 			case "grant":
 				if command.Report == nil {
 					operationError = errors.New("检测报告缺失")
 				} else {
-					operationError = gate.Grant(*command.Report)
+					gate.mu.Lock()
+					rechecking := gate.state.Mode == GateRechecking
+					configurationChanged := rechecking && !reflect.DeepEqual(gate.config, cfg)
+					gate.mu.Unlock()
+					if configurationChanged {
+						gate.Close("配置已变更，请重新检测")
+						operationError = errors.New("配置已变更，请重新检测")
+					} else {
+						operationError = gate.Grant(*command.Report)
+					}
 				}
 			case "renew":
 				operationError = gate.Renew(command.ReportID)
@@ -326,6 +345,9 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 func (c *GateClient) Status(ctx context.Context) (GateStatus, error) { return c.request(ctx, nil) }
 func (c *GateClient) BeginCheck(ctx context.Context) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "check"})
+}
+func (c *GateClient) BeginRecheck(ctx context.Context) (GateStatus, error) {
+	return c.request(ctx, &gateCommand{Action: "recheck"})
 }
 func (c *GateClient) SetFault(ctx context.Context, fault bool) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "fault", Fault: fault})

@@ -9,7 +9,7 @@ export function networkState(status, now = Date.now()) {
   const until = Date.parse(gate.until);
   if (gate.mode === "open" && Number.isFinite(until) && until > now)
     return { mode: "open", label: "外网已放行" };
-  if (gate.mode === "checking" && Number.isFinite(until) && until > now)
+  if (["checking", "rechecking"].includes(gate.mode) && Number.isFinite(until) && until > now)
     return { mode: "checking", label: "正在检查" };
   if (gate.mode === "closed" || (Number.isFinite(until) && until <= now))
     return { mode: "closed", label: "外网已关闭" };

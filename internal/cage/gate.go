@@ -18,6 +18,7 @@ import (
 const (
 	GateClosed        = "closed"
 	GateChecking      = "checking"
+	GateRechecking    = "rechecking"
 	GateOpen          = "open"
 	GateLease         = 90 * time.Second
 	DiagnosticHost    = "198.18.0.254"
@@ -56,18 +57,28 @@ type GateStatus struct {
 }
 
 // EgressGate is owned by the hostagent, not by the guest or browser UI.
-// Checking permits only the bounded synthetic diagnostic service. Public TCP
-// and arbitrary DNS remain closed until the complete report is accepted.
+// Checking permits only the bounded synthetic diagnostic service. Rechecking
+// keeps already-established public streams alive while denying new public TCP
+// and DNS until a replacement report is accepted.
 type EgressGate struct {
 	config                            Config
 	mu                                sync.Mutex
 	raw, diagnostic, failedDiagnostic *Egress
 	state                             GateStatus
 	epoch                             uint64
-	epochContext                      context.Context
-	cancel                            context.CancelFunc
-	timer                             *time.Timer
+	stateChanged                      chan struct{}
+	publicEpoch                       uint64
+	publicContext                     context.Context
+	cancelPublic                      context.CancelFunc
+	publicTimer                       *time.Timer
+	publicUntil                       time.Time
 	connections                       map[*gateConn]struct{}
+	checkEpoch                        uint64
+	checkContext                      context.Context
+	cancelCheck                       context.CancelFunc
+	checkTimer                        *time.Timer
+	checkUntil                        time.Time
+	checkConnections                  map[*gateConn]struct{}
 	probeRequests                     int
 }
 
@@ -87,15 +98,34 @@ func NewEgressGate(cfg Config) (*EgressGate, error) {
 	failed.connect = unavailableProxy{}
 	diagnostic.client.Transport.(*http.Transport).DisableKeepAlives = true
 	failed.client.Transport.(*http.Transport).DisableKeepAlives = true
-	ctx, cancel := context.WithCancel(context.Background())
+	publicContext, cancelPublic := context.WithCancel(context.Background())
+	checkContext, cancelCheck := context.WithCancel(context.Background())
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {
-		cancel()
+		cancelPublic()
+		cancelCheck()
 		return nil, err
 	}
-	g := &EgressGate{config: cfg, raw: raw, diagnostic: diagnostic, failedDiagnostic: failed,
-		epochContext: ctx, cancel: cancel, connections: make(map[*gateConn]struct{}),
-		state: GateStatus{Policy: SafetyPolicyVersion, RunID: hex.EncodeToString(id[:]), Configuration: cfg.Fingerprint(), Mode: GateClosed, Reason: "等待关键检查"}}
+	g := &EgressGate{
+		config:           cfg,
+		raw:              raw,
+		diagnostic:       diagnostic,
+		failedDiagnostic: failed,
+		stateChanged:     make(chan struct{}),
+		publicContext:    publicContext,
+		cancelPublic:     cancelPublic,
+		connections:      make(map[*gateConn]struct{}),
+		checkContext:     checkContext,
+		cancelCheck:      cancelCheck,
+		checkConnections: make(map[*gateConn]struct{}),
+		state: GateStatus{
+			Policy:        SafetyPolicyVersion,
+			RunID:         hex.EncodeToString(id[:]),
+			Configuration: cfg.Fingerprint(),
+			Mode:          GateClosed,
+			Reason:        "等待关键检查",
+		},
+	}
 	// DoH pools must obey revocation too; only this private transport can dial
 	// the configured resolver hostname without accepting a guest-supplied host.
 	raw.client.Transport.(*http.Transport).DialContext = g.dialDNS
@@ -127,7 +157,7 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 		g.mu.Unlock()
 		return errors.New("出口地址或环境设置变化需要重启环境")
 	}
-	connections := g.transitionLocked(GateClosed, false, "代理节点已变更，等待重新检查")
+	connections := g.closeLocked("代理节点已变更，等待重新检查")
 	g.config = cfg
 	g.state.Configuration = cfg.Fingerprint()
 	g.state.Report = nil
@@ -138,7 +168,13 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 
 func (g *EgressGate) Status() GateStatus {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	var connections []*gateConn
+	now := time.Now()
+	if g.state.Mode == GateChecking && !now.Before(g.checkUntil) ||
+		g.state.Mode == GateRechecking && (!now.Before(g.checkUntil) || !now.Before(g.publicUntil)) ||
+		g.state.Mode == GateOpen && !now.Before(g.publicUntil) {
+		connections = g.closeLocked("检查或监测授权已到期")
+	}
 	s := g.state
 	s.Epoch = g.epoch
 	s.PolicyVerified = g.raw.Allows("tcp", netip.MustParseAddrPort("1.1.1.1:443")) &&
@@ -146,21 +182,38 @@ func (g *EgressGate) Status() GateStatus {
 		!g.raw.Allows("icmp", netip.MustParseAddrPort("1.1.1.1:1")) &&
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("[2606:4700:4700::1111]:443")) &&
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("127.0.0.1:17777"))
-	if s.Mode != GateClosed && !time.Now().Before(s.Until) {
-		s.Mode = GateClosed
-		s.Reason = "检查或监测授权已到期"
-	}
 	s.Connections = len(g.connections)
 	if s.Report != nil {
 		r := *s.Report
 		r.Checks = append([]SafetyCheck(nil), r.Checks...)
 		s.Report = &r
 	}
+	g.mu.Unlock()
+	closeGateConnections(connections)
 	return s
 }
 
-func (g *EgressGate) validLocked(epoch uint64) bool {
-	return g.epoch == epoch && g.state.Mode != GateClosed && time.Now().Before(g.state.Until)
+func (g *EgressGate) publicValidLocked(epoch uint64) bool {
+	now := time.Now()
+	if g.publicEpoch != epoch || !now.Before(g.publicUntil) {
+		return false
+	}
+	return g.state.Mode == GateOpen || g.state.Mode == GateRechecking && now.Before(g.checkUntil)
+}
+
+func (g *EgressGate) checkValidLocked(epoch uint64) bool {
+	return g.checkEpoch == epoch && (g.state.Mode == GateChecking || g.state.Mode == GateRechecking) && time.Now().Before(g.checkUntil)
+}
+
+func (g *EgressGate) signalLocked() {
+	close(g.stateChanged)
+	g.stateChanged = make(chan struct{})
+}
+
+func (g *EgressGate) setStateLocked(mode string, fault bool, reason string) {
+	g.epoch++
+	g.state.Mode, g.state.Fault, g.state.Reason = mode, fault, reason
+	g.signalLocked()
 }
 
 func (g *EgressGate) armLocked(duration time.Duration) {
@@ -168,42 +221,85 @@ func (g *EgressGate) armLocked(duration time.Duration) {
 }
 
 func (g *EgressGate) armUntilLocked(until time.Time) {
-	if g.timer != nil {
-		g.timer.Stop()
+	if g.publicTimer != nil {
+		g.publicTimer.Stop()
 	}
+	g.publicUntil = until
 	g.state.Until = until
-	epoch := g.epoch
-	g.timer = time.AfterFunc(time.Until(until), func() {
+	epoch := g.publicEpoch
+	g.publicTimer = time.AfterFunc(time.Until(until), func() {
 		g.mu.Lock()
-		if epoch != g.epoch || time.Now().Before(g.state.Until) {
+		if epoch != g.publicEpoch || time.Now().Before(g.publicUntil) {
 			g.mu.Unlock()
 			return
 		}
-		connections := g.transitionLocked(GateClosed, false, "检查或监测授权已到期")
+		connections := g.closeLocked("检查或监测授权已到期")
 		g.mu.Unlock()
 		closeGateConnections(connections)
 	})
 }
 
-// Caller holds mu; connection closure happens after unlocking. The epoch is
-// invalidated before any connection can finish registering after a revoke.
-func (g *EgressGate) transitionLocked(mode string, fault bool, reason string) []*gateConn {
-	g.cancel()
-	if g.timer != nil {
-		g.timer.Stop()
+func (g *EgressGate) armCheckUntilLocked(until time.Time) {
+	if g.checkTimer != nil {
+		g.checkTimer.Stop()
 	}
-	g.epoch++
-	g.epochContext, g.cancel = context.WithCancel(context.Background())
-	g.state.Mode, g.state.Fault, g.state.Reason = mode, fault, reason
-	g.state.Until = time.Time{}
-	if mode == GateClosed {
-		g.state.CheckID = ""
+	g.checkUntil = until
+	if g.state.Mode == GateChecking {
+		g.state.Until = until
 	}
+	epoch := g.checkEpoch
+	g.checkTimer = time.AfterFunc(time.Until(until), func() {
+		g.mu.Lock()
+		if epoch != g.checkEpoch || time.Now().Before(g.checkUntil) {
+			g.mu.Unlock()
+			return
+		}
+		connections := g.closeLocked("检查或监测授权已到期")
+		g.mu.Unlock()
+		closeGateConnections(connections)
+	})
+}
+
+// Caller holds mu; connection closure happens after unlocking. Public and
+// diagnostic epochs are invalidated before a connection can finish registering.
+func (g *EgressGate) revokePublicLocked() []*gateConn {
+	g.cancelPublic()
+	if g.publicTimer != nil {
+		g.publicTimer.Stop()
+	}
+	g.publicEpoch++
+	g.publicContext, g.cancelPublic = context.WithCancel(context.Background())
+	g.publicUntil = time.Time{}
 	connections := make([]*gateConn, 0, len(g.connections))
 	for c := range g.connections {
 		connections = append(connections, c)
 	}
 	g.connections = make(map[*gateConn]struct{})
+	return connections
+}
+
+func (g *EgressGate) revokeCheckLocked() []*gateConn {
+	g.cancelCheck()
+	if g.checkTimer != nil {
+		g.checkTimer.Stop()
+	}
+	g.checkEpoch++
+	g.checkContext, g.cancelCheck = context.WithCancel(context.Background())
+	g.checkUntil = time.Time{}
+	connections := make([]*gateConn, 0, len(g.checkConnections))
+	for c := range g.checkConnections {
+		connections = append(connections, c)
+	}
+	g.checkConnections = make(map[*gateConn]struct{})
+	return connections
+}
+
+func (g *EgressGate) closeLocked(reason string) []*gateConn {
+	connections := append(g.revokePublicLocked(), g.revokeCheckLocked()...)
+	g.setStateLocked(GateClosed, false, reason)
+	g.state.CheckID = ""
+	g.state.CheckStartedAt = time.Time{}
+	g.state.Until = time.Time{}
 	return connections
 }
 
@@ -215,7 +311,7 @@ func closeGateConnections(connections []*gateConn) {
 
 func (g *EgressGate) Close(reason string) {
 	g.mu.Lock()
-	connections := g.transitionLocked(GateClosed, false, reason)
+	connections := g.closeLocked(reason)
 	g.mu.Unlock()
 	closeGateConnections(connections)
 }
@@ -226,11 +322,35 @@ func (g *EgressGate) BeginCheck() error {
 		return err
 	}
 	g.mu.Lock()
-	connections := g.transitionLocked(GateChecking, false, "关键检查进行中")
+	connections := append(g.revokePublicLocked(), g.revokeCheckLocked()...)
+	g.setStateLocked(GateChecking, false, "关键检查进行中")
 	g.state.CheckID = hex.EncodeToString(id[:])
 	g.state.CheckStartedAt = time.Now()
 	g.probeRequests = 0
-	g.armLocked(3 * time.Minute)
+	g.armCheckUntilLocked(time.Now().Add(3 * time.Minute))
+	g.mu.Unlock()
+	closeGateConnections(connections)
+	return nil
+}
+
+func (g *EgressGate) BeginRecheck() error {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	if g.state.Mode != GateOpen || !g.publicValidLocked(g.publicEpoch) || g.state.Report == nil ||
+		g.state.Report.Authorizes(g.state.RunID, g.state.Configuration, time.Now()) != nil {
+		g.mu.Unlock()
+		return ErrGateClosed
+	}
+	connections := g.revokeCheckLocked()
+	g.setStateLocked(GateRechecking, false, "关键检查进行中")
+	g.state.CheckID = hex.EncodeToString(id[:])
+	g.state.CheckStartedAt = time.Now()
+	g.state.Until = g.publicUntil
+	g.probeRequests = 0
+	g.armCheckUntilLocked(time.Now().Add(3 * time.Minute))
 	g.mu.Unlock()
 	closeGateConnections(connections)
 	return nil
@@ -238,13 +358,24 @@ func (g *EgressGate) BeginCheck() error {
 
 func (g *EgressGate) SetFault(fault bool) error {
 	g.mu.Lock()
-	if g.state.Mode != GateChecking || !g.validLocked(g.epoch) {
+	mode := g.state.Mode
+	if mode != GateChecking && mode != GateRechecking {
 		g.mu.Unlock()
 		return ErrGateClosed
 	}
-	until := g.state.Until
-	connections := g.transitionLocked(GateChecking, fault, "关键检查进行中")
-	g.armUntilLocked(until)
+	if !g.checkValidLocked(g.checkEpoch) || mode == GateRechecking && !g.publicValidLocked(g.publicEpoch) {
+		connections := g.closeLocked("检查或监测授权已到期")
+		g.mu.Unlock()
+		closeGateConnections(connections)
+		return ErrGateClosed
+	}
+	until := g.checkUntil
+	connections := g.revokeCheckLocked()
+	g.setStateLocked(mode, fault, "关键检查进行中")
+	if mode == GateRechecking {
+		g.state.Until = g.publicUntil
+	}
+	g.armCheckUntilLocked(until)
 	g.mu.Unlock()
 	closeGateConnections(connections)
 	return nil
@@ -252,16 +383,31 @@ func (g *EgressGate) SetFault(fault bool) error {
 
 func (g *EgressGate) Grant(report SafetyReport) error {
 	g.mu.Lock()
-	if g.state.Mode != GateChecking || !g.validLocked(g.epoch) || report.CheckID != g.state.CheckID || report.CreatedAt.Before(g.state.CheckStartedAt) {
+	mode := g.state.Mode
+	if mode != GateChecking && mode != GateRechecking {
+		g.mu.Unlock()
+		return errors.New("检测会话已失效，请重新检测")
+	}
+	if !g.checkValidLocked(g.checkEpoch) || mode == GateRechecking && !g.publicValidLocked(g.publicEpoch) {
+		connections := g.closeLocked("检查或监测授权已到期")
+		g.mu.Unlock()
+		closeGateConnections(connections)
+		return ErrGateClosed
+	}
+	if report.CheckID != g.state.CheckID || report.CreatedAt.Before(g.state.CheckStartedAt) {
 		g.mu.Unlock()
 		return errors.New("检测会话已失效，请重新检测")
 	}
 	if err := report.Authorizes(g.state.RunID, g.state.Configuration, time.Now()); err != nil {
+		connections := g.closeLocked(err.Error())
 		g.mu.Unlock()
+		closeGateConnections(connections)
 		return err
 	}
-	connections := g.transitionLocked(GateOpen, false, "")
+	connections := g.revokeCheckLocked()
+	g.setStateLocked(GateOpen, false, "")
 	g.state.CheckID = ""
+	g.state.CheckStartedAt = time.Time{}
 	report.Checks = append([]SafetyCheck(nil), report.Checks...)
 	g.state.Report = &report
 	g.armReportLeaseLocked(report)
@@ -273,33 +419,39 @@ func (g *EgressGate) Grant(report SafetyReport) error {
 func (g *EgressGate) Renew(reportID string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.state.Mode != GateOpen || !g.validLocked(g.epoch) || g.state.Report == nil || g.state.Report.ID != reportID {
+	if g.state.Mode != GateOpen || !g.publicValidLocked(g.publicEpoch) || g.state.Report == nil || g.state.Report.ID != reportID {
 		return ErrGateClosed
 	}
 	if err := g.state.Report.Authorizes(g.state.RunID, g.state.Configuration, time.Now()); err != nil {
 		return err
 	}
-	g.armReportLeaseLocked(*g.state.Report)
+	until := reportLeaseUntil(*g.state.Report, time.Now())
+	if !until.Equal(g.publicUntil) {
+		g.armUntilLocked(until)
+	}
 	return nil
 }
 
 func (g *EgressGate) armReportLeaseLocked(report SafetyReport) {
-	until := time.Now().Add(GateLease)
+	g.armUntilLocked(reportLeaseUntil(report, time.Now()))
+}
+
+func reportLeaseUntil(report SafetyReport, now time.Time) time.Time {
+	until := now.Add(GateLease)
 	if expiry := report.CreatedAt.Add(SafetyReportLifetime); expiry.Before(until) {
 		until = expiry
 	}
-	g.armUntilLocked(until)
+	return until
 }
 
 func (g *EgressGate) Allows(network string, dst netip.AddrPort) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	active := g.validLocked(g.epoch)
-	if active && g.state.Mode == GateChecking && network == "tcp" && dst.String() == DiagnosticAddress {
+	if g.checkValidLocked(g.checkEpoch) && network == "tcp" && dst.String() == DiagnosticAddress {
 		return true
 	}
 	public := g.raw.Allows(network, dst)
-	if active && g.state.Mode == GateOpen && public {
+	if g.state.Mode == GateOpen && g.publicValidLocked(g.publicEpoch) && public {
 		return true
 	}
 	switch network {
@@ -320,17 +472,55 @@ func (g *EgressGate) Allows(network string, dst netip.AddrPort) bool {
 func (g *EgressGate) operation(ctx context.Context, diagnostic bool) (context.Context, func(), uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.validLocked(g.epoch) || (!diagnostic && g.state.Mode != GateOpen) || (diagnostic && g.state.Mode != GateChecking) {
-		return nil, nil, 0, ErrGateClosed
+	var parent context.Context
+	var epoch uint64
+	if diagnostic {
+		if !g.checkValidLocked(g.checkEpoch) {
+			return nil, nil, 0, ErrGateClosed
+		}
+		parent, epoch = g.checkContext, g.checkEpoch
+	} else {
+		if g.state.Mode != GateOpen || !g.publicValidLocked(g.publicEpoch) {
+			return nil, nil, 0, ErrGateClosed
+		}
+		parent, epoch = g.publicContext, g.publicEpoch
 	}
 	child, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(g.epochContext, cancel)
-	return child, func() { stop(); cancel() }, g.epoch, nil
+	stop := context.AfterFunc(parent, cancel)
+	return child, func() { stop(); cancel() }, epoch, nil
+}
+
+func (g *EgressGate) accountOperation(ctx context.Context) (context.Context, func(), uint64, bool, error) {
+	waited := false
+	for {
+		g.mu.Lock()
+		if g.state.Mode == GateOpen && g.publicValidLocked(g.publicEpoch) {
+			child, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(g.publicContext, cancel)
+			epoch := g.publicEpoch
+			g.mu.Unlock()
+			return child, func() { stop(); cancel() }, epoch, waited, nil
+		}
+		if g.state.Mode != GateRechecking || !g.publicValidLocked(g.publicEpoch) {
+			g.mu.Unlock()
+			return nil, nil, 0, waited, ErrGateClosed
+		}
+		changed := g.stateChanged
+		g.mu.Unlock()
+		waited = true
+		select {
+		case <-ctx.Done():
+			return nil, nil, 0, waited, ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 func (g *EgressGate) track(c net.Conn, epoch uint64) (net.Conn, error) {
 	g.mu.Lock()
-	if !g.validLocked(epoch) || len(g.connections) >= 1024 {
+	// Admission is linearized by operation. A dial admitted while open may
+	// finish its bounded proxy handshake after a recheck starts.
+	if !g.publicValidLocked(epoch) || len(g.connections) >= 1024 {
 		g.mu.Unlock()
 		_ = c.SetDeadline(time.Now())
 		_ = c.Close()
@@ -342,9 +532,23 @@ func (g *EgressGate) track(c net.Conn, epoch uint64) (net.Conn, error) {
 	return wrapped, nil
 }
 
+func (g *EgressGate) trackDiagnostic(c net.Conn, epoch uint64) (net.Conn, error) {
+	g.mu.Lock()
+	if !g.checkValidLocked(epoch) || len(g.checkConnections) >= 64 {
+		g.mu.Unlock()
+		_ = c.SetDeadline(time.Now())
+		_ = c.Close()
+		return nil, ErrGateClosed
+	}
+	wrapped := &gateConn{Conn: c, gate: g, epoch: epoch, diagnostic: true}
+	g.checkConnections[wrapped] = struct{}{}
+	g.mu.Unlock()
+	return wrapped, nil
+}
+
 func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	dst, err := netip.ParseAddrPort(addr)
-	if err != nil || (network != "tcp" && network != "tcp4" && network != "tcp6") {
+	if err != nil || network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, ErrGateClosed
 	}
 	if addr == DiagnosticAddress {
@@ -353,7 +557,13 @@ func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net
 	if !g.raw.Allows("tcp", dst) {
 		return nil, ErrGateClosed
 	}
-	return g.dialDNS(ctx, network, addr)
+	connection, err := g.dialDNS(ctx, network, addr)
+	if errors.Is(err, ErrGateClosed) {
+		g.mu.Lock()
+		g.state.Counters.TCPDenied++
+		g.mu.Unlock()
+	}
+	return connection, err
 }
 
 // Shared guarded dial; the resolver is the only caller allowed to supply names.
@@ -381,7 +591,7 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 	defer done()
 	r, err := g.raw.ExchangeDNS(ctx, query)
 	g.mu.Lock()
-	valid := g.validLocked(epoch)
+	valid := g.publicValidLocked(epoch)
 	g.mu.Unlock()
 	if !valid {
 		return nil, ErrGateClosed
@@ -391,15 +601,19 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 
 type gateConn struct {
 	net.Conn
-	gate  *EgressGate
-	epoch uint64
-	once  sync.Once
+	gate       *EgressGate
+	epoch      uint64
+	diagnostic bool
+	once       sync.Once
 }
 
 func (c *gateConn) valid() bool {
 	c.gate.mu.Lock()
 	defer c.gate.mu.Unlock()
-	return c.gate.validLocked(c.epoch)
+	if c.diagnostic {
+		return c.gate.checkValidLocked(c.epoch)
+	}
+	return c.gate.publicValidLocked(c.epoch)
 }
 func (c *gateConn) Read(b []byte) (int, error) {
 	if !c.valid() {
@@ -426,7 +640,11 @@ func (c *gateConn) Close() error {
 		_ = c.Conn.SetDeadline(time.Now())
 		err = c.Conn.Close()
 		c.gate.mu.Lock()
-		delete(c.gate.connections, c)
+		if c.diagnostic {
+			delete(c.gate.checkConnections, c)
+		} else {
+			delete(c.gate.connections, c)
+		}
 		c.gate.mu.Unlock()
 	})
 	return err

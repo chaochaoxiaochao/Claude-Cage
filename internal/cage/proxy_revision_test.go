@@ -144,6 +144,42 @@ func TestProxyRevisionControlUpdatesHostRunningRecord(t *testing.T) {
 	if _, err := client.Grant(context.Background(), fixtureSafetyReport(g)); err != nil {
 		t.Fatal(err)
 	}
+	changedProfile := *next.GuestProfile
+	changedProfile.Hostname = "changed-host"
+	data, _ := json.Marshal(changedProfile)
+	profilePath := filepath.Join(profile, guestprofile.Filename)
+	rechecking, err := client.BeginRecheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	replacement := fixtureSafetyReport(g)
+	replacement.ID = "stale-configuration-recheck"
+	if _, err := client.Grant(context.Background(), replacement); err == nil || g.Status().Mode != GateClosed {
+		t.Fatal("configuration change lost the race with a recheck grant")
+	}
+	data, _ = json.Marshal(next.GuestProfile)
+	if err := os.WriteFile(profilePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checking, err = client.BeginCheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Grant(context.Background(), fixtureSafetyReport(g)); err != nil {
+		t.Fatal(err)
+	}
+	rechecking, err = client.BeginRecheck(context.Background())
+	if err != nil || rechecking.Mode != GateRechecking || rechecking.Configuration != next.Fingerprint() {
+		t.Fatal("authenticated recheck did not preserve the current configuration", rechecking, err)
+	}
+	replacement = fixtureSafetyReport(g)
+	replacement.ID = "control-recheck"
+	if _, err := client.Grant(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
 	// Cross the watchdog interval: a successful check must remain authorized.
 	time.Sleep(1200 * time.Millisecond)
 	if got := g.Status(); got.Mode != GateOpen || got.RunID != status.RunID {
@@ -152,12 +188,13 @@ func TestProxyRevisionControlUpdatesHostRunningRecord(t *testing.T) {
 	if err := next.CheckRunning(state); err != nil {
 		t.Fatal("check did not update the running record", err)
 	}
-	changedProfile := *next.GuestProfile
-	changedProfile.Hostname = "changed-host"
-	data, _ := json.Marshal(changedProfile)
-	profilePath := filepath.Join(profile, guestprofile.Filename)
+	data, _ = json.Marshal(changedProfile)
 	if err := os.WriteFile(profilePath, data, 0600); err != nil {
 		t.Fatal(err)
+	}
+	configuration := g.Status().Configuration
+	if _, err := client.BeginRecheck(context.Background()); err == nil || g.Status().Mode != GateClosed || g.Status().Configuration != configuration {
+		t.Fatal("recheck accepted or synchronized changed guest settings")
 	}
 	if _, err := client.BeginCheck(context.Background()); err == nil || g.Status().Mode != GateClosed {
 		t.Fatal("check accepted changed guest settings without restarting")

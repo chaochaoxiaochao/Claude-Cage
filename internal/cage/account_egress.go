@@ -315,9 +315,13 @@ func (n *nodeHandler) monitor() {
 	}
 }
 func (n *nodeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ctx, done, epoch, err := n.parent.operation(r.Context(), false)
+	ctx, done, epoch, waited, err := n.parent.accountOperation(r.Context())
 	if err != nil {
-		http.Error(w, "closed", 403)
+		status := http.StatusForbidden
+		if waited {
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, "closed", status)
 		return
 	}
 	defer done()

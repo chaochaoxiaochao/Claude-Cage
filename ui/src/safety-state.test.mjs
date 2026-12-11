@@ -48,6 +48,8 @@ test("only a live gate lease displays networking as allowed", () => {
     },
   };
   assert.equal(networkState(status, now).mode, "open");
+  status.safety.gate.mode = "rechecking";
+  assert.deepEqual(networkState(status, now), { mode: "checking", label: "正在检查" });
   assert.equal(networkState(status, now + 2000).mode, "closed");
   status.safety.gate.mode = "closed";
   assert.equal(networkState(status, now).mode, "closed");

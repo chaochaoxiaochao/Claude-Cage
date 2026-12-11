@@ -83,6 +83,23 @@ func TestNetworkStatusImmediatelyAfterManualGrant(t *testing.T) {
 			}
 			s.publishGate(opened)
 			checkStatus(cage.GateOpen, tc.locationError)
+			rechecking, err := client.BeginRecheck(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.publishGate(rechecking)
+			checkStatus(cage.GateRechecking, tc.locationError)
+			replacement := *rechecking.Report
+			replacement.ID, replacement.CheckID, replacement.CreatedAt = "background-recheck", rechecking.CheckID, time.Now()
+			for i := range replacement.Checks {
+				replacement.Checks[i].CheckedAt = replacement.CreatedAt
+			}
+			opened, err = client.Grant(t.Context(), replacement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.publishGate(opened)
+			checkStatus(cage.GateOpen, tc.locationError)
 			if s.proxyNetworkLost || !s.proxyNetworkRetry.IsZero() {
 				t.Fatal("fresh grant retained the obsolete interface recovery")
 			}

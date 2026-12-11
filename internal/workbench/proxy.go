@@ -99,7 +99,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 				state, label = "paused", "外网未放行"
 				if client, e := s.gateClient(); e == nil {
 					if gate, e := client.Status(ctx); e == nil {
-						if gate.Mode == cage.GateChecking {
+						if gate.Mode == cage.GateChecking || gate.Mode == cage.GateRechecking {
 							state, label = "checking", "正在检查"
 						} else if gate.Mode == cage.GateOpen && gate.Report != nil && gate.Report.Authorizes(gate.RunID, cfg.Fingerprint(), time.Now()) == nil && time.Now().Before(gate.Until) {
 							state, label = "ready", "已联网"
@@ -904,7 +904,7 @@ func (s *Server) checkProxyHealthWith(runningStage func(context.Context, string,
 		return
 	}
 	s.mu.Lock()
-	previouslyOpen := s.safety.Gate != nil && s.safety.Gate.Mode == cage.GateOpen
+	previouslyOpen := s.safety.Gate != nil && (s.safety.Gate.Mode == cage.GateOpen || s.safety.Gate.Mode == cage.GateRechecking)
 	previousError := s.safety.monitorError
 	s.mu.Unlock()
 	_ = s.closeProxyGate(reason)

@@ -608,7 +608,15 @@ func (s *Server) checkExitPolicy(ctx context.Context, cfg cage.Config, ip string
 	return state, message
 }
 
-func (s *Server) runSafetyCheck() (returned error) {
+func (s *Server) runSafetyCheck() error {
+	return s.runSafetyCheckMode(false, s.operationContext(), true)
+}
+
+func (s *Server) runSafetyRecheck(ctx context.Context) error {
+	return s.runSafetyCheckMode(true, ctx, false)
+}
+
+func (s *Server) runSafetyCheckMode(recheck bool, parent context.Context, ownsCheckCancel bool) (returned error) {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -635,12 +643,12 @@ func (s *Server) runSafetyCheck() (returned error) {
 		s.mu.Unlock()
 		return err
 	}
-	ctx, cancel := context.WithTimeout(s.operationContext(), 170*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 170*time.Second)
 	defer cancel()
 	s.safetyOp.Lock()
 	s.mu.Lock()
 	paused := s.networkPaused
-	if !paused {
+	if !paused && ownsCheckCancel {
 		s.checkCancel = cancel
 	}
 	s.mu.Unlock()
@@ -648,14 +656,36 @@ func (s *Server) runSafetyCheck() (returned error) {
 		s.safetyOp.Unlock()
 		return errors.New("外网已手动暂停；可重新检测以恢复联网")
 	}
-	defer func() { s.mu.Lock(); s.checkCancel = nil; s.mu.Unlock() }()
-	state, err := client.BeginCheck(ctx)
+	if ownsCheckCancel {
+		defer func() { s.mu.Lock(); s.checkCancel = nil; s.mu.Unlock() }()
+	}
+	var state cage.GateStatus
+	if recheck {
+		state, err = client.BeginRecheck(ctx)
+	} else {
+		state, err = client.BeginCheck(ctx)
+	}
 	if err == nil {
 		s.publishGate(state)
 	}
 	s.safetyOp.Unlock()
 	if err != nil {
-		_, _ = client.Close(context.Background(), "检测未启动，外网保持关闭")
+		if recheck {
+			s.safetyOp.Lock()
+			defer s.safetyOp.Unlock()
+		}
+		closeGate := true
+		if recheck && ctx.Err() != nil {
+			statusCtx, statusCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			current, statusErr := client.Status(statusCtx)
+			statusCancel()
+			closeGate = statusErr != nil || current.Mode == cage.GateRechecking
+		}
+		if closeGate {
+			if closed, closeErr := client.Close(context.Background(), "检测未启动，外网保持关闭"); closeErr == nil {
+				s.publishGate(closed)
+			}
+		}
 		return err
 	}
 	granted := false
@@ -665,7 +695,8 @@ func (s *Server) runSafetyCheck() (returned error) {
 		s.mu.Lock()
 		paused := s.networkPaused
 		s.mu.Unlock()
-		if !granted && !paused {
+		superseded := recheck && recheckNoLongerCurrent(client, state.CheckID)
+		if !granted && !paused && !superseded {
 			reason := "联网检查尚未完成，还没有取得全部检测结果。外网保持关闭。"
 			if returned != nil {
 				reason = returned.Error()
@@ -676,9 +707,9 @@ func (s *Server) runSafetyCheck() (returned error) {
 			}
 		}
 		s.mu.Lock()
-		if returned != nil {
+		if returned != nil && !superseded {
 			s.safety.Error = returned.Error()
-		} else {
+		} else if returned == nil {
 			s.safety.Error = ""
 		}
 		s.mu.Unlock()
@@ -948,6 +979,10 @@ func (s *Server) runSafetyCheck() (returned error) {
 	if paused || ctx.Err() != nil {
 		return errors.New("检测已取消，外网保持关闭")
 	}
+	current, currentErr := loadConfig(s.configPath)
+	if currentErr != nil || current.Fingerprint() != cfg.Fingerprint() {
+		return errors.New("运行配置已变化，请重新应用设置")
+	}
 	state, err = client.Grant(ctx, report)
 	if err != nil {
 		return err
@@ -958,6 +993,16 @@ func (s *Server) runSafetyCheck() (returned error) {
 	s.safety.VerifiedAt = time.Now()
 	s.mu.Unlock()
 	return nil
+}
+
+func recheckNoLongerCurrent(client *cage.GateClient, checkID string) bool {
+	if checkID == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	current, err := client.Status(ctx)
+	return err == nil && (current.Mode != cage.GateRechecking || current.CheckID != checkID)
 }
 
 // Monitoring renews a short host-owned lease without replaying the disruptive
@@ -1009,11 +1054,18 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		s.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.lifetimeContext(), 45*time.Second)
+	monitorCtx, cancel := context.WithCancel(s.lifetimeContext())
+	ctx, observationCancel := context.WithTimeout(monitorCtx, 45*time.Second)
 	s.mu.Lock()
 	s.monitorCancel = cancel
 	s.mu.Unlock()
-	defer func() { cancel(); s.mu.Lock(); s.monitorCancel = nil; s.mu.Unlock() }()
+	defer func() {
+		observationCancel()
+		cancel()
+		s.mu.Lock()
+		s.monitorCancel = nil
+		s.mu.Unlock()
+	}()
 	state, err := client.Status(ctx)
 	timing.stage("gate_status")
 	if err != nil {
@@ -1095,8 +1147,20 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	if issue != "" {
 		timing.result = "observation_failed"
 	}
-	s.finishSafetyObservation(ctx, client, state, ip, issue, recoverable)
+	recheck := s.finishSafetyObservation(ctx, client, state, ip, issue, recoverable)
 	timing.stage("finish_observation")
+	observationCancel()
+	if recheck {
+		timing.result = "recheck_started"
+		recheckCtx, recheckCancel := context.WithTimeout(monitorCtx, 170*time.Second)
+		if err := s.runSafetyRecheck(recheckCtx); err != nil {
+			timing.result = "recheck_failed"
+		} else {
+			timing.result = "rechecked"
+		}
+		recheckCancel()
+		timing.stage("full_recheck")
+	}
 }
 
 // Keep the already granted lease unchanged while retrying a timed-out exit
@@ -1132,7 +1196,31 @@ func (s *Server) finishSafetyMonitor(ctx context.Context, client *cage.GateClien
 	s.finishSafetyObservation(ctx, client, state, ip, issue, false)
 }
 
-func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateClient, state cage.GateStatus, ip, issue string, recoverable bool) {
+const (
+	safetyReportIdleRecheckAge   = 23*time.Hour + 30*time.Minute
+	safetyReportForcedRecheckAge = 23*time.Hour + 45*time.Minute
+)
+
+func safetyReportRecheckDue(state cage.GateStatus, now time.Time) bool {
+	if state.Report == nil {
+		return false
+	}
+	age := now.Sub(state.Report.CreatedAt)
+	return age >= safetyReportForcedRecheckAge || age >= safetyReportIdleRecheckAge && state.Connections == 0
+}
+
+func safetyRenewalOutcome(previous, renewed cage.GateStatus, now time.Time) (string, bool, bool) {
+	extended := renewed.Until.After(previous.Until)
+	if !extended {
+		return "renew_not_extended", true, false
+	}
+	if safetyReportRecheckDue(renewed, now) {
+		return "renewed_recheck_due", true, true
+	}
+	return "renewed", false, true
+}
+
+func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateClient, state cage.GateStatus, ip, issue string, recoverable bool) bool {
 	timing := s.startMonitorTiming()
 	timing.until = state.Until
 	defer s.recordMonitorTiming("renewal", timing)
@@ -1144,7 +1232,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	s.mu.Unlock()
 	if busy {
 		timing.result = "operation_cancelled"
-		return
+		return false
 	} // A user operation cancelled this monitor; it owns the next transition.
 	current, e := loadConfig(s.configPath)
 	if e != nil || current.Fingerprint() != state.Configuration {
@@ -1167,7 +1255,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 		s.safety.ExitIP = ip
 		s.safety.monitorError = issue
 		s.mu.Unlock()
-		return
+		return false
 	}
 	renewed, err := client.Renew(ctx, state.Report.ID)
 	timing.stage("gate_renew")
@@ -1182,15 +1270,20 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 		s.mu.Lock()
 		s.safety.Error = "运行监测未能续期，请重新检测"
 		s.mu.Unlock()
-		return
+		return false
 	}
-	timing.result = "renewed"
+	now := time.Now()
+	result, recheck, extended := safetyRenewalOutcome(state, renewed, now)
+	timing.result = result
 	s.publishGate(renewed)
 	s.mu.Lock()
-	s.safety.VerifiedAt = time.Now()
+	if extended {
+		s.safety.VerifiedAt = now
+	}
 	s.safety.Error = ""
 	s.safety.monitorError = ""
 	s.exitProbeError = ""
 	s.safety.ExitIP = ip
 	s.mu.Unlock()
+	return recheck
 }

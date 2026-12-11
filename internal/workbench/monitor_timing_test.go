@@ -103,7 +103,7 @@ func TestSafetyMonitorRunsWhileOperationLockIsHeld(t *testing.T) {
 	}
 }
 
-func TestConcurrentSafetyMonitorKeepsManualPause(t *testing.T) {
+func TestConcurrentSafetyRecheckKeepsManualPause(t *testing.T) {
 	s, gate := grantedToolUpdateServer(t)
 	s.setJobForTest(Job{})
 	s.safety.VerifiedAt = time.Now().Add(-time.Minute)
@@ -112,6 +112,11 @@ func TestConcurrentSafetyMonitorKeepsManualPause(t *testing.T) {
 	go func() {
 		defer close(finished)
 		s.monitorSafetyWithProbe(func(ctx context.Context, _ cage.Config) (string, error) {
+			if err := gate.BeginRecheck(); err != nil {
+				t.Error(err)
+				return "", err
+			}
+			s.publishGate(gate.Status())
 			close(started)
 			<-ctx.Done()
 			return "", ctx.Err()
@@ -136,6 +141,27 @@ func TestConcurrentSafetyMonitorKeepsManualPause(t *testing.T) {
 	}
 	if gate.Status().Mode != cage.GateClosed {
 		t.Fatal("monitor reopened networking after manual pause")
+	}
+}
+
+func TestRecheckSupersessionRequiresANewerGateTransition(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	client, err := s.gateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.BeginRecheck(); err != nil {
+		t.Fatal(err)
+	}
+	state := gate.Status()
+	s.setJobForTest(Job{Running: true, Kind: "resources"})
+	defer s.setJobForTest(Job{})
+	if recheckNoLongerCurrent(client, state.CheckID) {
+		t.Fatal("an unrelated job was treated as the owner of the gate transition")
+	}
+	gate.Close("newer transition")
+	if !recheckNoLongerCurrent(client, state.CheckID) {
+		t.Fatal("a newer gate transition was not recognized")
 	}
 }
 
@@ -249,5 +275,37 @@ func TestSteadyMonitorRoundsAreSummarized(t *testing.T) {
 	want := []string{"completed:0", "operation_lock_busy:4", "operation_lock_busy:0", "completed:0", "completed:1", "completed:0", "completed:1"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("records %v, want %v", got, want)
+	}
+}
+
+func TestSafetyReportProactiveRecheckThresholds(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name        string
+		age         time.Duration
+		connections int
+		want        bool
+	}{
+		{"before idle", safetyReportIdleRecheckAge - time.Second, 0, false},
+		{"idle", safetyReportIdleRecheckAge, 0, true},
+		{"idle with stream", safetyReportIdleRecheckAge, 1, false},
+		{"forced with stream", safetyReportForcedRecheckAge, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := cage.GateStatus{Connections: tc.connections, Report: &cage.SafetyReport{CreatedAt: now.Add(-tc.age)}}
+			if got := safetyReportRecheckDue(state, now); got != tc.want {
+				t.Fatalf("recheck due = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNonExtendingRenewalTriggersDistinctRecheck(t *testing.T) {
+	now := time.Now()
+	previous := cage.GateStatus{Until: now.Add(time.Minute)}
+	renewed := cage.GateStatus{Until: previous.Until, Report: &cage.SafetyReport{CreatedAt: now.Add(-23 * time.Hour)}}
+	result, recheck, verified := safetyRenewalOutcome(previous, renewed, now)
+	if result != "renew_not_extended" || !recheck || verified {
+		t.Fatalf("outcome = %q recheck=%v verified=%v", result, recheck, verified)
 	}
 }
