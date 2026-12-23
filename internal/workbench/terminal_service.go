@@ -429,7 +429,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		} else if sharedRecord != nil && sharedRecord.Terminal {
 			selection = sharedRecord.Account
 		} else {
-			selection, err = s.selectTerminalClaudeAccount(command, input.ClaudeAccountID, login, workspace)
+			selection, err = s.selectWorkbenchTerminalClaudeAccount(command, input.ClaudeAccountID, login, workspace)
 		}
 		if err != nil {
 			return nil, err
@@ -530,6 +530,14 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 }
 
 func validClaudeGuestID(id string) bool { return id == "default" || validClaudeID(id) }
+
+func (s *Server) selectWorkbenchTerminalClaudeAccount(command, requested string, login bool, workspace string) (claudeSelection, error) {
+	selection, err := s.selectTerminalClaudeAccount(command, requested, login, workspace)
+	if !login && (requested == "" || requested == "auto") && errors.Is(err, errNoClaudeAllocation) {
+		return s.fallbackClaudeAccount(err)
+	}
+	return selection, err
+}
 
 func (s *Server) selectTerminalClaudeAccount(command, requested string, login bool, workspace string) (claudeSelection, error) {
 	parts, valid := mobileLaunchArgs(command, claudeSelection{})

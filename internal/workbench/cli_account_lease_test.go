@@ -82,6 +82,135 @@ func TestCLIAccountLeaseRefusesAnAccountThatNeedsLogin(t *testing.T) {
 	}
 }
 
+func TestCLIAccountLeaseAutoFallsBackToReadyAccountWhenExhaustedOrUnscheduled(t *testing.T) {
+	now := time.Now()
+	exhausted := &claudeQuota{
+		FiveHour:   &claudeWindow{UsedPercentage: 100, ResetsAt: now.Add(time.Hour).Unix(), ObservedAt: now.Unix()},
+		ObservedAt: now.Unix(),
+	}
+	const (
+		idDisabled = "111111111111111111111111"
+		idEnabled  = "222222222222222222222222"
+		idUnlinked = "333333333333333333333333"
+		idExpired  = "444444444444444444444444"
+	)
+
+	t.Run("prefers enabled exhausted account over disabled ready account", func(t *testing.T) {
+		s := testServer(t)
+		s.ready = true
+		if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+			{ID: idDisabled, Label: "Disabled", Source: "managed", Enabled: false, Status: "ready", Email: "disabled@example.org"},
+			{ID: idEnabled, Label: "Enabled", Source: "managed", Enabled: true, Status: "ready", Email: "enabled@example.org", Quota: exhausted},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		selection, release, err := s.leaseCLIAccount("auto")
+		if err != nil {
+			t.Fatalf("expected fallback to enabled exhausted account: %v", err)
+		}
+		defer release()
+		if selection.ID != idEnabled {
+			t.Fatalf("selected %q, want %q", selection.ID, idEnabled)
+		}
+	})
+
+	t.Run("falls back to first ready linked account among multiple disabled accounts", func(t *testing.T) {
+		s := testServer(t)
+		s.ready = true
+		if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+			{ID: idExpired, Label: "Expired", Source: "managed", Enabled: false, Status: "expired", Email: "expired@example.org"},
+			{ID: idUnlinked, Label: "Unlinked", Source: "managed", Enabled: false, Status: "ready", CodeUnlinked: true, Email: "unlinked@example.org"},
+			{ID: idDisabled, Label: "Ready", Source: "managed", Enabled: false, Status: "ready", Email: "ready@example.org"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		selection, release, err := s.leaseCLIAccount("auto")
+		if err != nil {
+			t.Fatalf("expected fallback to ready disabled account: %v", err)
+		}
+		defer release()
+		if selection.ID != idDisabled {
+			t.Fatalf("selected %q, want %q", selection.ID, idDisabled)
+		}
+	})
+
+	t.Run("skips account with active login session during fallback", func(t *testing.T) {
+		s := testServer(t)
+		s.ready = true
+		if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+			{ID: idEnabled, Label: "LoggingIn", Source: "managed", Enabled: true, Status: "ready", Email: "enabled@example.org", Quota: exhausted},
+			{ID: idDisabled, Label: "Fallback", Source: "managed", Enabled: false, Status: "ready", Email: "disabled@example.org"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		s.terminals.mu.Lock()
+		s.terminals.sessions = map[string]*terminalSession{
+			"login-1": {id: "login-1", kind: "claude-login", claudeAccountID: idEnabled, physicalProfile: idEnabled, done: make(chan struct{})},
+		}
+		s.terminals.mu.Unlock()
+
+		selection, release, err := s.leaseCLIAccount("auto")
+		if err != nil {
+			t.Fatalf("expected fallback to skip logging-in account: %v", err)
+		}
+		defer release()
+		if selection.ID != idDisabled {
+			t.Fatalf("selected %q, want %q", selection.ID, idDisabled)
+		}
+	})
+
+	t.Run("refuses when no ready linked account exists", func(t *testing.T) {
+		s := testServer(t)
+		s.ready = true
+		if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+			{ID: idExpired, Label: "Expired", Source: "managed", Enabled: true, Status: "expired", Email: "expired@example.org"},
+			{ID: idUnlinked, Label: "Unlinked", Source: "managed", Enabled: false, Status: "ready", CodeUnlinked: true, Email: "unlinked@example.org"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		s.cliAccountLease(w, leaseRequest(t, context.Background(), s.token, "auto"))
+		if w.Code != http.StatusConflict || len(s.mobileCLI.activeAccounts()) != 0 {
+			t.Fatalf("leased an ineligible account: %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestWorkbenchTerminalAutoFallsBackToReadyAccountWhenExhausted(t *testing.T) {
+	now := time.Now()
+	exhausted := &claudeQuota{
+		FiveHour:   &claudeWindow{UsedPercentage: 100, ResetsAt: now.Add(time.Hour).Unix(), ObservedAt: now.Unix()},
+		ObservedAt: now.Unix(),
+	}
+	const (
+		idDisabled = "111111111111111111111111"
+		idEnabled  = "222222222222222222222222"
+	)
+
+	s := testServer(t)
+	if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+		{ID: idDisabled, Label: "Disabled", Source: "managed", Enabled: false, Status: "ready", Email: "disabled@example.org"},
+		{ID: idEnabled, Label: "Enabled", Source: "managed", Enabled: true, Status: "ready", Email: "enabled@example.org", Quota: exhausted},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, requested := range []string{"", "auto"} {
+		selection, err := s.selectWorkbenchTerminalClaudeAccount("claude", requested, false, s.workspace())
+		if err != nil {
+			t.Fatalf("requested=%q: expected fallback to ready account: %v", requested, err)
+		}
+		if selection.ID != idEnabled {
+			t.Fatalf("requested=%q: selected %q, want %q", requested, selection.ID, idEnabled)
+		}
+	}
+
+	selection, err := s.selectWorkbenchTerminalClaudeAccount("ccs sample", "auto", false, s.workspace())
+	if err != nil || selection != (claudeSelection{}) {
+		t.Fatalf("ccs terminal should not fall back to Cage pool: %#v %v", selection, err)
+	}
+}
+
 func TestCLIAccountScriptRunsWithTheSelectedProfile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("guest shell integration runs on Unix")

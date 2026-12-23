@@ -86,7 +86,7 @@ func (s *Server) leaseCLIAccount(requested string) (claudeSelection, func(), err
 	}
 	selection, err := s.selectClaudeAccount(requested, false, "")
 	if requested == "auto" && errors.Is(err, errNoClaudeAllocation) {
-		selection, err = s.soleClaudeAccount(err)
+		selection, err = s.fallbackClaudeAccount(err)
 	}
 	if err != nil {
 		return empty, nil, err
@@ -108,17 +108,26 @@ func (s *Server) leaseCLIAccount(requested string) (claudeSelection, func(), err
 	return selection, release, nil
 }
 
-// A single registered account is the only identity available even when the
-// desktop has not enrolled it in automatic scheduling.
-func (s *Server) soleClaudeAccount(cause error) (claudeSelection, error) {
+// When automatic scheduling finds no account with remaining quota or enabled
+// participation, fall back to a ready account so CLI runs stay aligned with
+// the Workbench terminal selector. Prefer enrolled accounts before unscheduled
+// ones, and skip profiles currently completing a login.
+func (s *Server) fallbackClaudeAccount(cause error) (claudeSelection, error) {
 	s.claudeAccounts.mu.Lock()
 	list, err := s.loadClaudeAccounts()
 	s.claudeAccounts.mu.Unlock()
 	if err != nil {
 		return claudeSelection{}, err
 	}
-	if len(list.Accounts) == 1 {
-		if a := list.Accounts[0]; !a.Enabled && a.Status == "ready" && !a.CodeUnlinked {
+	for _, wantEnabled := range []bool{true, false} {
+		for _, a := range list.Accounts {
+			if a.Enabled != wantEnabled || a.Status != "ready" || a.CodeUnlinked || a.Email == "" {
+				continue
+			}
+			candidate := claudeSelection{ID: a.ID, GuestID: a.guestID()}
+			if _, conflict := s.terminals.existingProfileLogin(candidate, false); conflict != nil {
+				continue
+			}
 			return s.selectClaudeAccount(a.ID, false, "")
 		}
 	}
