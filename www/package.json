@@ -1,7 +1,7 @@
 {
   "name": "claude-cage-website",
   "type": "module",
-  "version": "0.2.1-wired.3",
+  "version": "0.2.1-wired.4",
   "private": true,
   "description": "Claude Cage project website and macOS, Windows and Linux downloads",
   "license": "MIT",
