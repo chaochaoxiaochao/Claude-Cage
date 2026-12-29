@@ -8,8 +8,24 @@ package qemu
 import (
 	"net"
 	"os"
+	"runtime"
 	"syscall"
+
+	"github.com/sirupsen/logrus"
 )
+
+const (
+	dgramSendBufBytes = 1 << 20
+	dgramRecvBufBytes = 4 << 20
+)
+
+func dgramBufferCapped(goos string, sendBuf, recvBuf int) bool {
+	if goos == "linux" {
+		// Linux doubles SO_SNDBUF/SO_RCVBUF up to 2 * net.core.{w,r}mem_max.
+		return sendBuf < 2*dgramSendBufBytes || recvBuf < 2*dgramRecvBufBytes
+	}
+	return sendBuf < dgramSendBufBytes || recvBuf < dgramRecvBufBytes
+}
 
 // dgramPair returns the two ends of a connected datagram socket, as vz does
 // for its network: ours as a net.Conn for the netstack, and QEMU's as a file
@@ -31,8 +47,15 @@ func dgramPair() (ours net.Conn, qemu *os.File, err error) {
 	}
 	for _, fd := range fds {
 		// Best effort: the kernel caps these (net.core.wmem_max, rmem_max).
-		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1<<20)
-		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<20)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, dgramSendBufBytes)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, dgramRecvBufBytes)
+	}
+	if runtime.GOOS == "linux" {
+		sendBuf, sendErr := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+		recvBuf, recvErr := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if sendErr == nil && recvErr == nil && dgramBufferCapped(runtime.GOOS, sendBuf, recvBuf) {
+			logrus.Warnf("Linux capped dgram socket buffers below target (SO_SNDBUF=%d, SO_RCVBUF=%d); raise net.core.rmem_max and net.core.wmem_max to 4194304", sendBuf, recvBuf)
+		}
 	}
 	f := os.NewFile(uintptr(fds[0]), "usernet-dgram")
 	defer f.Close()

@@ -44,6 +44,18 @@ sudo apt install ./Cage-<版本>-linux-amd64.deb
 
 安装器随附 Cage 后台、工作台和 Mihomo 代理核心。APT 安装 WebKitGTK 等图形依赖。只连接 SSH 主机时可直接打开应用。要使用本机环境，请再运行 `sudo apt install qemu-system-x86 qemu-utils ovmf openssh-client iproute2 git` 并确认 KVM 可用。首次启动本机环境时会下载 Debian 镜像与环境工具。
 
+Ubuntu 22.04 默认源中的 QEMU 为 6.2，不支持 `dgram` 网卡后端（需要 QEMU 7.2 及以上），在大上下文并发等高流量场景下可能触发客机 `virtio_net` 发送队列卡死。建议在 Ubuntu 22.04 上通过 Canonical 官方 Backports 源将 QEMU 升级到 9.x，并将宿主机 socket 缓冲区上限调至 4 MiB：
+
+```sh
+sudo add-apt-repository -y ppa:canonical-server/server-backports
+sudo apt update
+sudo apt install --only-upgrade -y qemu-system-x86 qemu-utils
+printf 'net.core.rmem_max = 4194304\nnet.core.wmem_max = 4194304\n' | sudo tee /etc/sysctl.d/99-cage-dgram.conf
+sudo sysctl --system
+```
+
+升级后重启 Cage，可运行 `agent-vm doctor` 或 `cage agent host.inspect` 确认已无 QEMU `dgram` / socket 缓冲区告警。
+
 安装和启动 Cage 不要求启用主机 Git 裸仓库保护，也不因这项设置要求升级 Git。Cage 不修改主机的全局 Git 配置。
 
 作为手机远程主机时，Cage 通过系统的 `systemd-inhibit` 和 logind 申请保持系统运行，屏幕仍可熄灭。完整安装包依赖 systemd；服务或用户权限不满足时，“设置 → 远程连接”会显示防休眠失败原因，不会自动改动系统电源策略。

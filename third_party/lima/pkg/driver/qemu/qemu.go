@@ -837,6 +837,9 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		// needs QEMU 7.2 or later.
 		args = append(args, "-netdev", "dgram,id=net0,local.type=fd,local.str={{ fd_dgram }}")
 	case firstUsernetIndex == -1 && cfg.UsernetQEMUSock != "":
+		if runtime.GOOS == "linux" && cfg.UsernetDgram != nil && !strings.Contains(string(features.NetdevHelp), "dgram") {
+			logrus.Warn("QEMU does not support the 'dgram' netdev (requires QEMU 7.2+); falling back to legacy 'socket' netdev, which can stall virtio-net TX under heavy traffic")
+		}
 		args = append(args, "-netdev", fmt.Sprintf("socket,id=net0,fd={{ fd_connect %q }}", cfg.UsernetQEMUSock))
 	case firstUsernetIndex == -1:
 		args = append(args, "-netdev", fmt.Sprintf("user,id=net0,net=%s,dhcpstart=%s,hostfwd=tcp:%s:%d-:22",

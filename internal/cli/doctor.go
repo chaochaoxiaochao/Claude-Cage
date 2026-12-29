@@ -114,6 +114,9 @@ func (e *app) doctorCmd(ctx context.Context, args []string) int {
 	case "linux":
 		if host.LinuxPrereqs(&prereqs) {
 			d.line("ok", "QEMU and /dev/kvm are usable")
+			for _, w := range host.LinuxNetworkWarnings(ctx) {
+				d.line("warn", w.Message, w.Hint)
+			}
 		} else {
 			d.line("fail", "QEMU or KVM is not usable", strings.Split(strings.TrimSuffix(prereqs.String(), "\n"), "\n")...)
 		}

@@ -54,3 +54,11 @@ func TestFdDgramTemplate(t *testing.T) {
 	_, err = (&qArgTemplateApplier{}).applyTemplate("{{ fd_dgram }}")
 	assert.ErrorContains(t, err, "no datagram socket")
 }
+
+func TestDgramBufferCapped(t *testing.T) {
+	assert.Assert(t, !dgramBufferCapped("linux", 2*dgramSendBufBytes, 2*dgramRecvBufBytes))
+	assert.Assert(t, dgramBufferCapped("linux", 425984, 425984))
+	assert.Assert(t, dgramBufferCapped("linux", 2*dgramSendBufBytes, 2*(2<<20)))
+	assert.Assert(t, !dgramBufferCapped("darwin", dgramSendBufBytes, dgramRecvBufBytes))
+	assert.Assert(t, dgramBufferCapped("darwin", dgramSendBufBytes-1, dgramRecvBufBytes))
+}

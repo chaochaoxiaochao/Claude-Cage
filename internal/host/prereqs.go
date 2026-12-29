@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -9,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // qemuBinary is QEMU's emulator for this host's architecture, and the
@@ -99,6 +102,112 @@ func LinuxPrereqs(w io.Writer) bool {
 		ok = false
 	}
 	return ok
+}
+
+const (
+	linuxRecommendedRmemMax = 4 << 20 // 4 MiB, matches dgramPair SO_RCVBUF
+	linuxRecommendedWmemMax = 1 << 20 // 1 MiB, matches dgramPair SO_SNDBUF
+	linuxNetdevProbeTimeout = 5 * time.Second
+)
+
+// LinuxNetworkWarning describes a non-fatal Linux VM networking limitation
+// that can degrade stability under heavy traffic.
+type LinuxNetworkWarning struct {
+	Code    string
+	Message string
+	Hint    string
+	Detail  string
+}
+
+func qemuExeFor(goarch, envValue string) string {
+	if fields := strings.Fields(envValue); len(fields) > 0 {
+		return strings.Trim(fields[0], `"'`)
+	}
+	bin, _ := qemuBinaryFor(goarch, "")
+	return bin
+}
+
+func qemuEnvKeyFor(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "QEMU_SYSTEM_X86_64"
+	case "arm64":
+		return "QEMU_SYSTEM_AARCH64"
+	default:
+		return "QEMU_SYSTEM_" + strings.ToUpper(goarch)
+	}
+}
+
+func hasQEMUNetdev(helpOutput, name string) bool {
+	for _, line := range strings.Split(helpOutput, "\n") {
+		if strings.TrimSpace(line) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func readSysctlInt(path string) (int, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	return parseSysctlInt(string(b))
+}
+
+func parseSysctlInt(raw string) (int, bool) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func linuxNetworkWarnings(netdevHelp string, hasNetdevHelp bool, rmemMax, wmemMax int, hasRmem, hasWmem bool) []LinuxNetworkWarning {
+	var warnings []LinuxNetworkWarning
+	if hasNetdevHelp && !hasQEMUNetdev(netdevHelp, "dgram") {
+		warnings = append(warnings, LinuxNetworkWarning{
+			Code:    "qemu_no_dgram",
+			Message: "QEMU does not support the 'dgram' netdev (requires QEMU 7.2+); falling back to legacy 'socket' netdev, which can stall virtio-net TX under heavy traffic",
+			Hint:    "Upgrade QEMU to 7.2+ (on Ubuntu 22.04: sudo add-apt-repository -y ppa:canonical-server/server-backports && sudo apt update && sudo apt install --only-upgrade -y qemu-system-x86 qemu-utils).",
+			Detail:  "当前 QEMU 不支持 dgram 网卡后端（需 QEMU 7.2+），将回退到旧版 socket 后端，大流量下可能触发虚拟网卡卡死；Ubuntu 22.04 可通过 ppa:canonical-server/server-backports 升级 qemu-system-x86。",
+		})
+	}
+	if (hasRmem && rmemMax < linuxRecommendedRmemMax) || (hasWmem && wmemMax < linuxRecommendedWmemMax) {
+		warnings = append(warnings, LinuxNetworkWarning{
+			Code:    "linux_socket_buf_small",
+			Message: fmt.Sprintf("Linux socket buffer limits are smaller than Cage's dgram targets (rmem_max=%d, wmem_max=%d; recommended >= %d / %d)", rmemMax, wmemMax, linuxRecommendedRmemMax, linuxRecommendedWmemMax),
+			Hint:    "Raise limits in /etc/sysctl.d/99-cage-dgram.conf (net.core.rmem_max = 4194304, net.core.wmem_max = 4194304) and run: sudo sysctl --system",
+			Detail:  fmt.Sprintf("宿主机 socket 缓冲区上限偏小（rmem_max=%d、wmem_max=%d），会截断 dgram 缓冲区；建议将 net.core.rmem_max 与 net.core.wmem_max 调至 4194304。", rmemMax, wmemMax),
+		})
+	}
+	return warnings
+}
+
+// LinuxNetworkWarnings checks non-fatal Linux QEMU and kernel socket buffer
+// conditions that affect VM networking stability. Returns nil outside Linux.
+func LinuxNetworkWarnings(ctx context.Context) []LinuxNetworkWarning {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var netdevHelp string
+	var hasNetdevHelp bool
+	qemuBin := qemuExeFor(runtime.GOARCH, os.Getenv(qemuEnvKeyFor(runtime.GOARCH)))
+	if path, err := exec.LookPath(qemuBin); err == nil {
+		probeCtx, cancel := context.WithTimeout(ctx, linuxNetdevProbeTimeout)
+		out, err := exec.CommandContext(probeCtx, path, "-netdev", "help").CombinedOutput()
+		cancel()
+		if err == nil {
+			netdevHelp = string(out)
+			hasNetdevHelp = true
+		}
+	}
+	rmemMax, hasRmem := readSysctlInt("/proc/sys/net/core/rmem_max")
+	wmemMax, hasWmem := readSysctlInt("/proc/sys/net/core/wmem_max")
+	return linuxNetworkWarnings(netdevHelp, hasNetdevHelp, rmemMax, wmemMax, hasRmem, hasWmem)
 }
 
 // canReadWrite: opening it, which /dev/kvm allows without doing anything.
